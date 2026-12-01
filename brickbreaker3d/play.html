@@ -164,6 +164,28 @@
         font-size: 11px;
         max-width: 48vw;
       }
+
+      #bb-mobile-controls button:not(#bb-paddle-stick) {
+        white-space: nowrap;
+      }
+    }
+
+    @media (max-width: 700px) {
+      #bb-mobile-controls {
+        gap: 5px !important;
+        padding-left: 6px !important;
+        padding-right: 6px !important;
+      }
+
+      #bb-mobile-controls button:not(#bb-paddle-stick) {
+        padding-left: 6px !important;
+        padding-right: 6px !important;
+        font-size: 10px !important;
+      }
+
+      #bb-input-mode {
+        display: none !important;
+      }
     }
 
     #orientation-guard-bb {
@@ -244,11 +266,10 @@
     <button onclick="startGame('multi3')">👥 3 Players</button>
     <button onclick="startGame('multi4')">👥 4 Players</button>
   </div>
-  <div id="info">SPACE: Pause | ESC: Menu | DESKTOP: Mouse paddle, right-drag orbit | MOBILE: left swipe=paddle, right
-    swipe=orbit, optional gyro</div>
+  <div id="info">SPACE: Pause | ESC: Menu | DESKTOP: mouse steers inside the arena, V switches to orbit | MOBILE: bottom circle steers outside the arena, tilt optional, VIEW switches to orbit</div>
 
-  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+  <script src="/lib/three/three.min.js"></script>
+  <script src="/lib/three/OrbitControls.js"></script>
   <script src="/js/multiplayer-client.js?v=20260507c"></script>
   <script src="/js/substrates/game_manager.js?v=20260507d"></script>
   <script src="/js/substrates/game_setup.js?v=20260516a"></script>
@@ -393,9 +414,60 @@
       border-color: #ff5050;
       color: #fff;
     }
+
+    #btn-camera-mode {
+      position: fixed;
+      top: 60px;
+      right: 12px;
+      z-index: 9998;
+      min-height: 38px;
+      padding: 0 12px;
+      border-radius: 999px;
+      border: 1px solid rgba(0, 255, 204, 0.55);
+      color: #c8fff3;
+      background: rgba(4, 20, 34, 0.88);
+      font: 700 12px Rajdhani, sans-serif;
+      letter-spacing: 0.06em;
+      cursor: pointer;
+    }
+
+    #btn-camera-mode[aria-pressed="true"] {
+      color: #061719;
+      background: #58e8ce;
+      box-shadow: 0 0 18px rgba(0, 255, 204, 0.5);
+    }
   </style>
+  <button id="btn-camera-mode" type="button" aria-pressed="false" aria-label="Switch to camera orbit controls">CAMERA: OFF (V)</button>
   <button id="btn-leave-game" title="Leave Game" aria-label="Leave Game"
     onclick="if(confirm('Leave this game?')) window.location.href='/brickbreaker3d/lobby.html';">&times;</button>
+  <script>
+    (function () {
+      const button = document.getElementById('btn-camera-mode');
+      const info = document.getElementById('info');
+      const defaultInfo = info.textContent;
+
+      function setCameraMode(enabled) {
+        window.__BB_CAMERA_MODE = enabled;
+        if (typeof controls !== 'undefined' && controls && typeof THREE !== 'undefined') {
+          controls.mouseButtons.LEFT = enabled ? THREE.MOUSE.ROTATE : null;
+          controls.mouseButtons.RIGHT = THREE.MOUSE.ROTATE;
+        }
+        button.setAttribute('aria-pressed', String(enabled));
+        button.textContent = enabled ? 'CAMERA: ON (V)' : 'CAMERA: OFF (V)';
+        button.setAttribute('aria-label', enabled ? 'Switch back to paddle controls' : 'Switch to camera orbit controls');
+        info.textContent = enabled ? 'CAMERA MODE: left-drag to orbit | right-drag also orbits | press V or Camera to steer' : defaultInfo;
+      }
+
+      window.__BB_CAMERA_MODE = false;
+      button.addEventListener('click', () => setCameraMode(!window.__BB_CAMERA_MODE));
+      document.addEventListener('keydown', event => {
+        if (event.code !== 'KeyV' || event.repeat) return;
+        const target = event.target;
+        if (target && /INPUT|TEXTAREA|SELECT/.test(target.tagName)) return;
+        setCameraMode(!window.__BB_CAMERA_MODE);
+      });
+    })();
+  </script>
 </body>
 
 </html>

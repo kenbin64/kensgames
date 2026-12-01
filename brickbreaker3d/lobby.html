@@ -21,22 +21,6 @@
       --surface-border: rgba(0, 180, 255, 0.16);
     }
 
-    /* Gyroid live background — same renderer the portal uses. */
-    #gyroid-bg {
-      position: fixed;
-      inset: 0;
-      z-index: 0;
-      width: 100%;
-      height: 100%;
-      opacity: 0.22;
-      pointer-events: none;
-      /* Prevent the canvas from contributing intrinsic size to the flex layout */
-      flex-shrink: 0;
-      flex-basis: 0;
-      max-height: 0;
-      overflow: hidden;
-    }
-
     body {
       display: flex;
       flex-direction: column;
@@ -58,104 +42,6 @@
       z-index: 4;
       min-height: 0;
       overflow: hidden;
-    }
-
-    #mp-panel-host {
-      width: 100%;
-      max-width: 560px;
-      margin: 0 auto;
-      flex: 1;
-      min-height: 0;
-      display: flex;
-    }
-
-    .cabinet {
-      width: 220px;
-      margin: 0 auto 32px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      animation: fadeUp .5s ease;
-    }
-
-    @keyframes fadeUp {
-      from {
-        opacity: 0;
-        transform: translateY(20px)
-      }
-
-      to {
-        opacity: 1;
-        transform: translateY(0)
-      }
-    }
-
-    .cab-top {
-      width: 160px;
-      height: 14px;
-      background: var(--accent);
-      box-shadow: var(--gaccent);
-      border-radius: 4px 4px 0 0;
-    }
-
-    .cab-body {
-      width: 180px;
-      background: var(--surface);
-      border: 1px solid var(--surface-border);
-      box-shadow: inset 0 0 30px rgba(0, 180, 255, .06);
-      border-radius: 0 0 8px 8px;
-      padding: 20px 16px;
-      text-align: center;
-    }
-
-    .cab-screen {
-      width: 100%;
-      height: 90px;
-      background: #02040c;
-      border: 2px solid rgba(0, 255, 255, .4);
-      border-radius: 4px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 32px;
-      margin-bottom: 12px;
-      box-shadow: inset 0 0 20px rgba(0, 255, 255, .15);
-      color: var(--accent2);
-      text-shadow: var(--gaccent2);
-    }
-
-    .cab-label {
-      font-family: var(--fa);
-      font-size: 9px;
-      letter-spacing: 3px;
-      color: var(--accent);
-      text-shadow: var(--gaccent);
-      text-transform: uppercase;
-    }
-
-    .cab-buttons {
-      display: flex;
-      gap: 6px;
-      justify-content: center;
-      margin-top: 10px;
-    }
-
-    .cab-btn {
-      width: 12px;
-      height: 12px;
-      border-radius: 50%;
-      background: var(--ny);
-      box-shadow: 0 0 6px var(--ny);
-    }
-
-    .cab-btn:nth-child(2) {
-      background: var(--ng);
-      box-shadow: 0 0 6px var(--ng);
-    }
-
-    .cab-btn:nth-child(3) {
-      background: var(--nc);
-      box-shadow: 0 0 6px var(--nc);
     }
 
     .player-card {
@@ -181,11 +67,6 @@
     .player-meta {
       font-size: 11px;
       color: var(--txm);
-    }
-
-    /* Keep lobby single-viewport and panel-first. */
-    .cabinet {
-      display: none;
     }
 
     @media (max-height: 760px) {
@@ -237,8 +118,8 @@
         <li><a href="/">&#8592; Portal</a></li>
         <li><a href="/fasttrack/lobby.html">FastTrack</a></li>
         <li><a href="/starfighter/lobby.html">Alien Attack</a></li>
-        <li><a href="/4DTicTacToe/">4D TicTacToe</a></li>
-        <li><a href="/assemble/">Assemble</a></li>
+        <li><a href="/cubic3d/lobby.html">Cubic</a></li>
+        <li><a href="/4DTicTacToe/index.html?setup=1">4D TicTacToe</a></li>
       </ul>
       <div class="arc-nav-right" id="nav-avatar"></div>
     </div>
@@ -246,24 +127,12 @@
   <div class="lobby-wrap">
     <div class="hollywood-hills" aria-hidden="true"></div>
     <div class="hollywood-searchlights" aria-hidden="true"></div>
-    <div class="cabinet">
-      <div class="cab-top"></div>
-      <div class="cab-body">
-        <div class="cab-screen">&#9632;&#9632;&#9632;&#9632;&#9632;&#9632;&#9632;<br>&#9679;&#8594;</div>
-        <div class="cab-label">BrickBreaker 3D</div>
-        <div class="cab-buttons">
-          <div class="cab-btn"></div>
-          <div class="cab-btn"></div>
-          <div class="cab-btn"></div>
-        </div>
-      </div>
-    </div>
     <div class="player-card">
       <div class="arc-avatar" id="av-badge" style="font-size:26px;border-color:var(--accent);box-shadow:var(--gaccent)">
       </div>
       <div>
         <div class="player-name" id="p-name">Player</div>
-        <div class="player-meta">3D Arcade &bull; Solo &amp; Head-to-Head</div>
+        <div class="player-meta">3D Arcade &bull; Solo &amp; Multiplayer</div>
       </div>
     </div>
     <!-- Unified multiplayer panel mount (Solo vs AI / Play a Friend) -->

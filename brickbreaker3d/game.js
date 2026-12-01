@@ -87,12 +87,24 @@ const MOBILE_INPUT = {
     enabled: (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || ''))
         || (typeof window !== 'undefined' && 'ontouchstart' in window && window.innerWidth < 1024),
     touchActive: false,
-    touchNormX: 0,                  // legacy — retained for any external read; unused by new drag path
-    paddleTargetX: 0,               // world-X paddle should move toward (set by touch drag)
+    touchNormX: 0,
+    paddleTargetX: 0,
+    paddleTargetZ: 0,
     _paddleAnchorX: 0,              // paddle X at touchdown — drag is relative to this
+    _paddleAnchorZ: 0,
     _paddleStartClientX: 0,         // finger X at touchdown
+    _paddleStartClientY: 0,
     _paddleSensitivity: 1,          // world-units per CSS pixel, recomputed per touchdown
+    _paddleSensitivityZ: 1,
     tiltEnabled: false,
+    cameraTouchEnabled: false,
+    stickActive: false,
+    stickX: 0,
+    stickZ: 0,
+    stickAnchorX: 0,
+    stickAnchorZ: 0,
+    stickPointerId: null,
+    controlTrayHeight: 92,
     tiltNormX: 0,
     tiltMode: 'paddle', // 'paddle' | 'camera'
     paddleTouchId: null,
@@ -142,11 +154,18 @@ const FINAL_LAYER_INDEX = 0;
 // √φ ≈ 1.272 — still golden-ratio derived but half the spike of the old φ = 1.618.
 const FINAL_LAYER_SPEED_MULT = __pick('finalLayerSpeedMult', 1.272);
 const PADDLE_SHRINK_FACTOR = __pick('paddleShrinkFactor', 0.628);
-// How hard the paddle chases the pointer, per frame. 1 would be the old
-// teleport; below about 0.2 it feels like steering a boat.
-const PADDLE_FOLLOW = __pick('paddleFollow', 0.38);
-// World units per frame under keyboard control.
+// Paddle motion is integrated in seconds so mouse, touch, keyboard, and impact
+// response feel consistent across refresh rates.
 const PADDLE_KEY_SPEED = __pick('paddleKeySpeed', 0.85);
+const PADDLE_MAX_SPEED = __pick('paddleMaxSpeed', 42);
+const PADDLE_ACCELERATION = __pick('paddleAcceleration', 160);
+const PADDLE_STEERING_GAIN = __pick('paddleSteeringGain', 9);
+const PADDLE_COLLISION_RESTITUTION = __pick('paddleCollisionRestitution', 0.72);
+// Bots react with a short tracking delay and have a lower top speed than a
+// human-controlled paddle, leaving room for a clean dodge or interception.
+const AI_PADDLE_SPEED_RATIO = __pick('aiPaddleSpeedRatio', 0.68);
+const AI_PADDLE_RESPONSE = __pick('aiPaddleResponse', 5.0);
+const AI_PADDLE_AIM_ERROR = __pick('aiPaddleAimError', 1.1);
 
 function fib1to4(n) {
     // Fibonacci starting at F1=1, F2=1
@@ -218,24 +237,22 @@ function setPaddlePenalty(playerIdx, isShrunk) {
     paddle.scale.z = ratio;
 }
 
-function estimateTimeToY(ball, targetY) {
-    // Solve: y(t) = y0 + vy*t - 0.5*g*t^2 = targetY
-    // => 0.5*g*t^2 - vy*t + (targetY - y0) = 0
-    const y0 = ball.position.y;
-    const vy = ball.velocity.y;
-    const a = 0.5 * GRAVITY;
-    const b = -vy;
-    const c = (targetY - y0);
-    const disc = b * b - 4 * a * c;
-    if (disc <= 0 || Math.abs(a) < 1e-9) {
-        const denom = Math.abs(vy) > 1e-6 ? Math.abs(vy) : 1e-6;
-        return Math.max(0, Math.abs(y0 - targetY) / denom);
-    }
-    const sqrtD = Math.sqrt(disc);
-    const t1 = (-b + sqrtD) / (2 * a);
-    const t2 = (-b - sqrtD) / (2 * a);
-    const t = Math.max(t1, t2);
-    return Number.isFinite(t) && t > 0 ? t : 0;
+function guessBallIntercept(ball, paddleY) {
+    // A bot makes a rough visual guess: choose a short look-ahead from the
+    // ball's height band, then add uncertainty. It does not solve a ballistic
+    // landing time or account for upcoming wall/brick bounces, so its estimate
+    // can be late or off target like a human read.
+    const height = Math.max(0, ball.position.y - paddleY);
+    const lookAhead = height > HALF_H * 1.3 ? 22
+        : height > HALF_H * 0.65 ? 16
+            : height > HALF_H * 0.25 ? 10 : 5;
+    const frames = Math.max(2, lookAhead + (Math.random() - 0.5) * lookAhead * 0.7);
+    const uncertainty = 0.8 + height * 0.035 + (ball.turbulence || 0) * 12;
+    return {
+        x: ball.position.x + ball.velocity.x * frames + (Math.random() - 0.5) * uncertainty,
+        z: ball.position.z + ball.velocity.z * frames + (Math.random() - 0.5) * uncertainty,
+        height,
+    };
 }
 
 // Legacy per-layer boosts replaced by final-layer one-time boost (see brick collision logic).
@@ -259,7 +276,10 @@ function setArenaSize(numPlayers) {
 
 function fitCameraToArena() {
     if (!camera || !controls) return;
-    const aspect = Math.max(0.6, window.innerWidth / Math.max(1, window.innerHeight));
+    const canvas = renderer && renderer.domElement;
+    const aspect = Math.max(0.6, canvas
+        ? canvas.clientWidth / Math.max(1, canvas.clientHeight)
+        : window.innerWidth / Math.max(1, window.innerHeight));
     const vFov = THREE.MathUtils.degToRad(camera.fov);
     const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
     // Margin, not decoration. The fit was arithmetically right and still framed
@@ -272,8 +292,13 @@ function fitCameraToArena() {
     const distByW = halfW / Math.tan(hFov / 2);
     const distByH = halfH / Math.tan(vFov / 2);
     const dist = Math.max(distByW, distByH, 72);
-    camera.position.set(0, -2, dist);
-    controls.target.set(0, -3, 0);
+    // Start level with the middle of the brick stack. This keeps the brick
+    // faces square to the view instead of showing broad top surfaces; orbit
+    // remains available so each player can choose a different angle.
+    const { topLayerY, layerStride } = brickMetrics();
+    const brickCenterY = topLayerY - 1.5 * layerStride;
+    camera.position.set(0, brickCenterY, dist);
+    controls.target.set(0, brickCenterY, 0);
 }
 
 // Arena meshes that get rebuilt per game
@@ -318,8 +343,12 @@ function initScene() {
         MIDDLE: THREE.MOUSE.PAN,
         RIGHT: THREE.MOUSE.ROTATE
     };
+    controls.enableRotate = true;
+    controls.minPolarAngle = 0.04;
+    controls.maxPolarAngle = Math.PI - 0.04;
+    controls.rotateSpeed = 1.6;
     controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
+    controls.dampingFactor = 0.16;
     controls.minDistance = 40;
     controls.maxDistance = 250;
     controls.target.set(0, 0, 0);
@@ -328,7 +357,7 @@ function initScene() {
     if (MOBILE_INPUT.enabled && THREE.TOUCH) {
         controls.touches = {
             ONE: THREE.TOUCH.NONE,
-            TWO: THREE.TOUCH.DOLLY,
+            TWO: THREE.TOUCH.DOLLY_ROTATE,
         };
     }
 
@@ -370,116 +399,141 @@ function initScene() {
 
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('resize', onWindowResize);
-    if (MOBILE_INPUT.enabled) initMobileControls();
+    if (MOBILE_INPUT.enabled) {
+        initMobileControls();
+        onWindowResize();
+    }
 }
 
 function initMobileControls() {
     if (document.getElementById('bb-mobile-controls')) return;
 
-    const rotateCameraGesture = (dx, dy, mult = 0.005) => {
-        if (!controls) return;
-        controls.rotateLeft(dx * mult);
-        controls.rotateUp(dy * mult);
-        controls.update();
-    };
-
     const wrap = document.createElement('div');
     wrap.id = 'bb-mobile-controls';
-    wrap.style.cssText = 'position:fixed;left:10px;right:10px;bottom:10px;z-index:140;display:flex;gap:8px;align-items:center;';
+    wrap.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:92px;z-index:140;display:flex;gap:8px;align-items:center;padding:7px 10px;background:linear-gradient(180deg,rgba(5,13,27,.88),rgba(5,13,27,.98));border-top:1px solid rgba(0,255,204,.22);touch-action:none;';
+    const joystick = document.createElement('button');
+    joystick.id = 'bb-paddle-stick';
+    joystick.type = 'button';
+    joystick.setAttribute('aria-label', 'Virtual paddle control. Drag the knob to move the paddle.');
+    joystick.style.cssText = 'position:relative;flex:0 0 78px;width:78px;height:78px;padding:0;border:2px solid rgba(0,255,204,.7);border-radius:50%;background:radial-gradient(circle,rgba(15,49,65,.92),rgba(4,15,28,.96));box-shadow:inset 0 0 14px rgba(0,255,204,.14);touch-action:none;';
+    const stickCenter = document.createElement('span');
+    stickCenter.style.cssText = 'position:absolute;left:50%;top:50%;width:5px;height:5px;border-radius:50%;background:rgba(143,255,234,.7);transform:translate(-50%,-50%);';
+    const stickKnob = document.createElement('span');
+    stickKnob.id = 'bb-paddle-stick-knob';
+    stickKnob.style.cssText = 'position:absolute;left:50%;top:50%;width:30px;height:30px;border:1px solid rgba(160,255,239,.85);border-radius:50%;background:radial-gradient(circle at 35% 30%,rgba(120,255,232,.78),rgba(0,96,89,.9));box-shadow:0 0 12px rgba(0,255,204,.42);transform:translate(-50%,-50%);pointer-events:none;';
+    joystick.append(stickCenter, stickKnob);
     const tiltBtn = document.createElement('button');
     tiltBtn.id = 'bb-tilt-btn';
-    tiltBtn.textContent = 'TILT';
-    tiltBtn.style.cssText = 'height:44px;padding:0 10px;border:1px solid rgba(0,255,204,.55);background:rgba(4,20,34,.82);color:#00ffcc;border-radius:10px;font:700 11px Rajdhani,sans-serif;';
+    tiltBtn.textContent = 'TILT: OFF';
+    tiltBtn.style.cssText = 'height:40px;padding:0 10px;border:1px solid rgba(0,255,204,.55);background:rgba(4,20,34,.82);color:#00ffcc;border-radius:10px;font:700 11px Rajdhani,sans-serif;touch-action:manipulation;';
 
     const gyroModeBtn = document.createElement('button');
     gyroModeBtn.id = 'bb-gyro-mode-btn';
-    gyroModeBtn.textContent = 'GYRO:PADDLE';
-    gyroModeBtn.style.cssText = 'height:44px;padding:0 10px;border:1px solid rgba(0,255,204,.45);background:rgba(4,20,34,.72);color:#9ffff0;border-radius:10px;font:700 11px Rajdhani,sans-serif;';
+    gyroModeBtn.textContent = 'TILT: PADDLE';
+    gyroModeBtn.style.cssText = 'height:40px;padding:0 10px;border:1px solid rgba(0,255,204,.45);background:rgba(4,20,34,.72);color:#9ffff0;border-radius:10px;font:700 11px Rajdhani,sans-serif;touch-action:manipulation;';
+
+    const viewBtn = document.createElement('button');
+    viewBtn.id = 'bb-view-btn';
+    viewBtn.textContent = 'VIEW: PADDLE';
+    viewBtn.style.cssText = 'height:40px;padding:0 10px;border:1px solid rgba(180,120,255,.55);background:rgba(20,8,34,.82);color:#d9c1ff;border-radius:10px;font:700 11px Rajdhani,sans-serif;touch-action:manipulation;';
 
     const imuSupported = (typeof window !== 'undefined') && (typeof DeviceOrientationEvent !== 'undefined');
+    if (controls && THREE.TOUCH) {
+        controls.touches = { ONE: null, TWO: THREE.TOUCH.DOLLY_ROTATE };
+    }
 
     const modeLabel = document.createElement('div');
     modeLabel.id = 'bb-input-mode';
-    modeLabel.style.cssText = 'position:fixed;left:10px;bottom:62px;z-index:141;padding:6px 10px;border-radius:8px;border:1px solid rgba(0,255,204,.45);background:rgba(4,20,34,.78);color:#9ffff0;font:700 11px Rajdhani,sans-serif;letter-spacing:.06em;';
+    modeLabel.style.cssText = 'margin-left:auto;max-width:34vw;padding:6px 8px;border-radius:8px;border:1px solid rgba(0,255,204,.35);background:rgba(4,20,34,.5);color:#9ffff0;font:700 10px Rajdhani,sans-serif;letter-spacing:.04em;line-height:1.25;';
     const setModeLabel = (isImu, tiltMode = MOBILE_INPUT.tiltMode) => {
-        modeLabel.textContent = isImu
-            ? (tiltMode === 'camera' ? 'GYRO CAMERA + DRAG PADDLE' : 'GYRO PADDLE + 2-FINGER ZOOM')
-            : 'DRAG ANYWHERE = PADDLE | 2-FINGER = ZOOM';
+        const touchMode = MOBILE_INPUT.cameraTouchEnabled ? 'Touch playfield to orbit' : 'Drag the circle to move';
+        const tiltHint = isImu ? (tiltMode === 'camera' ? 'Tilt orbits camera' : (MOBILE_INPUT.stickActive ? 'Circle overrides tilt' : 'Tilt moves paddle')) : 'Circle stays outside playfield';
+        modeLabel.textContent = `${touchMode} · ${tiltHint}`;
         modeLabel.style.color = isImu ? '#b8ffe8' : '#9ffff0';
         modeLabel.style.borderColor = isImu ? 'rgba(100,255,220,.75)' : 'rgba(0,255,204,.45)';
     };
     setModeLabel(false);
-    document.body.appendChild(modeLabel);
-
+    wrap.appendChild(joystick);
     wrap.appendChild(tiltBtn);
     wrap.appendChild(gyroModeBtn);
+    wrap.appendChild(viewBtn);
+    wrap.appendChild(modeLabel);
     document.body.appendChild(wrap);
 
-    // Full-screen relative-delta paddle drag, attached to the renderer canvas
-    // so two-finger pinch falls through to OrbitControls (THREE.TOUCH.DOLLY).
-    // Drag is anchored: paddle starts at its current X on touchdown and moves
-    // by (finger Δx × sensitivity). Touchend leaves the paddle in place — no
-    // center-snap. Multi-touch releases paddle control immediately so pinch
-    // works without fighting the drag.
-    const dragTarget = (renderer && renderer.domElement) ? renderer.domElement : window;
-
-    const beginPaddleDrag = (touch) => {
-        if (!paddles || paddles.length === 0 || !paddles[0]) return false;
-        MOBILE_INPUT.paddleTouchId = touch.identifier;
-        MOBILE_INPUT.touchActive = true;
-        MOBILE_INPUT._paddleAnchorX = paddles[0].position.x;
-        MOBILE_INPUT._paddleStartClientX = touch.clientX;
-        // Sensitivity: a full-screen swipe ≈ 1.5× full paddle travel, so the
-        // user can cover the arena edge-to-edge in one stroke AND still dial
-        // in fine corrections at the slow end.
-        const halfScreen = Math.max(160, window.innerWidth * 0.5);
-        MOBILE_INPUT._paddleSensitivity = (PADDLE_BOUND * 1.5) / halfScreen;
-        MOBILE_INPUT.paddleTargetX = MOBILE_INPUT._paddleAnchorX;
-        return true;
+    // A fixed Wally-style circle in the reserved strip controls the paddle
+    // without a finger covering the arena. Releasing holds the last position.
+    const readStick = (event) => {
+        const rect = joystick.getBoundingClientRect();
+        const radius = rect.width * 0.34;
+        let dx = event.clientX - (rect.left + rect.width / 2);
+        let dy = event.clientY - (rect.top + rect.height / 2);
+        const rawDistance = Math.hypot(dx, dy);
+        const distance = Math.min(rawDistance, radius);
+        if (rawDistance > radius) { dx *= radius / rawDistance; dy *= radius / rawDistance; }
+        const dead = radius * 0.12;
+        const adjusted = Math.max(0, Math.hypot(dx, dy) - dead) / Math.max(1, radius - dead);
+        const norm = Math.min(1, adjusted);
+        const angleScale = distance > dead ? norm / distance : 0;
+        MOBILE_INPUT.stickX = dx * angleScale;
+        MOBILE_INPUT.stickZ = dy * angleScale;
+        stickKnob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
     };
-
-    const releasePaddleDrag = () => {
-        MOBILE_INPUT.touchActive = false;
-        MOBILE_INPUT.paddleTouchId = null;
-        // Intentionally retain paddleTargetX — paddle holds last position.
+    joystick.addEventListener('pointerdown', (event) => {
+        if (!gameActive || !paddles[0]) return;
+        event.preventDefault();
+        MOBILE_INPUT.stickPointerId = event.pointerId;
+        MOBILE_INPUT.stickActive = true;
+        MOBILE_INPUT.stickAnchorX = paddles[0].position.x;
+        MOBILE_INPUT.stickAnchorZ = paddles[0].position.z;
+        joystick.setPointerCapture(event.pointerId);
+        readStick(event);
+        setModeLabel(MOBILE_INPUT.tiltEnabled, MOBILE_INPUT.tiltMode);
+    });
+    joystick.addEventListener('pointermove', (event) => {
+        if (!MOBILE_INPUT.stickActive || event.pointerId !== MOBILE_INPUT.stickPointerId) return;
+        event.preventDefault();
+        readStick(event);
+    });
+    const releaseStick = (event) => {
+        if (!MOBILE_INPUT.stickActive || (event && event.pointerId !== MOBILE_INPUT.stickPointerId)) return;
+        MOBILE_INPUT.stickActive = false;
+        MOBILE_INPUT.stickPointerId = null;
+        MOBILE_INPUT.stickX = 0;
+        MOBILE_INPUT.stickZ = 0;
+        stickKnob.style.transform = 'translate(-50%,-50%)';
+        setModeLabel(MOBILE_INPUT.tiltEnabled, MOBILE_INPUT.tiltMode);
     };
+    joystick.addEventListener('pointerup', releaseStick);
+    joystick.addEventListener('pointercancel', releaseStick);
+    joystick.addEventListener('lostpointercapture', releaseStick);
 
-    dragTarget.addEventListener('touchstart', (e) => {
-        // Two or more fingers → let OrbitControls handle pinch; drop any drag.
-        if (e.touches.length >= 2) {
-            if (MOBILE_INPUT.touchActive) releasePaddleDrag();
-            return;
+    viewBtn.addEventListener('click', () => {
+        MOBILE_INPUT.cameraTouchEnabled = !MOBILE_INPUT.cameraTouchEnabled;
+        if (controls && THREE.TOUCH) {
+            controls.touches = {
+                ONE: MOBILE_INPUT.cameraTouchEnabled ? THREE.TOUCH.ROTATE : null,
+                TWO: THREE.TOUCH.DOLLY_ROTATE,
+            };
         }
-        const touch = e.changedTouches[0];
-        if (!touch) return;
-        if (beginPaddleDrag(touch)) e.preventDefault();
-    }, { passive: false });
-
-    dragTarget.addEventListener('touchmove', (e) => {
-        if (!MOBILE_INPUT.touchActive) return;
-        // Second finger landed mid-drag → cede control to pinch zoom.
-        if (e.touches.length >= 2) { releasePaddleDrag(); return; }
-        const touch = Array.from(e.touches).find(t => t.identifier === MOBILE_INPUT.paddleTouchId);
-        if (!touch) return;
-        e.preventDefault();
-        const dx = touch.clientX - MOBILE_INPUT._paddleStartClientX;
-        const tx = MOBILE_INPUT._paddleAnchorX + dx * MOBILE_INPUT._paddleSensitivity;
-        MOBILE_INPUT.paddleTargetX = Math.max(-PADDLE_BOUND, Math.min(PADDLE_BOUND, tx));
-    }, { passive: false });
-
-    dragTarget.addEventListener('touchend', (e) => {
-        const ended = Array.from(e.changedTouches).some(t => t.identifier === MOBILE_INPUT.paddleTouchId);
-        if (ended) releasePaddleDrag();
-    }, { passive: true });
-    dragTarget.addEventListener('touchcancel', releasePaddleDrag, { passive: true });
+        viewBtn.textContent = MOBILE_INPUT.cameraTouchEnabled ? 'VIEW: ORBIT' : 'VIEW: PADDLE';
+        setModeLabel(MOBILE_INPUT.tiltEnabled);
+    });
 
     const onTilt = (ev) => {
-        if (!MOBILE_INPUT.tiltEnabled || typeof ev.gamma !== 'number') return;
-        MOBILE_INPUT.tiltNormX = Math.max(-1, Math.min(1, ev.gamma / 30));
-        if (MOBILE_INPUT.tiltNeutralGamma == null) MOBILE_INPUT.tiltNeutralGamma = ev.gamma;
-        if (MOBILE_INPUT.tiltNeutralBeta == null) MOBILE_INPUT.tiltNeutralBeta = ev.beta;
+        if (!MOBILE_INPUT.tiltEnabled || !Number.isFinite(ev.gamma)) return;
+        if (MOBILE_INPUT.tiltNeutralGamma == null) {
+            MOBILE_INPUT.tiltNeutralGamma = ev.gamma;
+            MOBILE_INPUT.tiltNeutralBeta = Number.isFinite(ev.beta) ? ev.beta : 0;
+            MOBILE_INPUT.tiltNormX = 0;
+            return;
+        }
+        const dgPaddle = ev.gamma - MOBILE_INPUT.tiltNeutralGamma;
+        const deadZone = 2.5;
+        const fullTilt = 25;
+        const activeTilt = Math.sign(dgPaddle) * Math.max(0, Math.abs(dgPaddle) - deadZone);
+        MOBILE_INPUT.tiltNormX = Math.max(-1, Math.min(1, activeTilt / (fullTilt - deadZone)));
         const dg = ev.gamma - MOBILE_INPUT.tiltNeutralGamma;
-        const db = ev.beta - MOBILE_INPUT.tiltNeutralBeta;
+        const db = Number.isFinite(ev.beta) ? ev.beta - MOBILE_INPUT.tiltNeutralBeta : 0;
         MOBILE_INPUT.tiltNormYaw = Math.max(-1, Math.min(1, dg / 26));
         MOBILE_INPUT.tiltNormPitch = Math.max(-1, Math.min(1, db / 26));
     };
@@ -490,14 +544,14 @@ function initMobileControls() {
         gyroModeBtn.disabled = true;
         gyroModeBtn.style.opacity = '0.65';
         tiltBtn.style.opacity = '0.65';
-        tiltBtn.title = 'IMU not available. Drag anywhere on screen to move paddle.';
+        tiltBtn.title = 'Tilt sensing is unavailable. Use the circle control outside the playfield.';
         gyroModeBtn.title = 'IMU not available.';
         setModeLabel(false);
     }
 
     gyroModeBtn.addEventListener('click', () => {
         MOBILE_INPUT.tiltMode = (MOBILE_INPUT.tiltMode === 'paddle') ? 'camera' : 'paddle';
-        gyroModeBtn.textContent = MOBILE_INPUT.tiltMode === 'camera' ? 'GYRO:CAMERA' : 'GYRO:PADDLE';
+        gyroModeBtn.textContent = MOBILE_INPUT.tiltMode === 'camera' ? 'TILT: CAMERA' : 'TILT: PADDLE';
         if (MOBILE_INPUT.tiltMode === 'camera') {
             MOBILE_INPUT.tiltNeutralGamma = null;
             MOBILE_INPUT.tiltNeutralBeta = null;
@@ -517,7 +571,8 @@ function initMobileControls() {
                 MOBILE_INPUT.tiltEnabled = true;
                 MOBILE_INPUT.tiltNeutralGamma = null;
                 MOBILE_INPUT.tiltNeutralBeta = null;
-                tiltBtn.textContent = 'TILT ON';
+                tiltBtn.textContent = 'TILT: ON';
+                tiltBtn.title = 'Tilt the phone to steer. Tap again to recenter or turn tilt off.';
                 setModeLabel(true, MOBILE_INPUT.tiltMode);
             } catch (_) {
                 MOBILE_INPUT.tiltEnabled = false;
@@ -530,26 +585,30 @@ function initMobileControls() {
         MOBILE_INPUT.tiltNormYaw = 0;
         MOBILE_INPUT.tiltNormPitch = 0;
         window.removeEventListener('deviceorientation', onTilt, true);
-        tiltBtn.textContent = 'TILT';
+        tiltBtn.textContent = 'TILT: OFF';
         setModeLabel(false);
     });
 }
 
 function applyMobilePaddleControl() {
     if (!MOBILE_INPUT.enabled || !gameActive || gamePaused || paddles.length === 0 || !players[0] || !players[0].alive) return;
-    // Touch drag wins over gyro when active. Touch supplies a world-X target
-    // directly (relative-delta drag); gyro supplies a normalized [-1,1] that
-    // maps to absolute paddle position.
+    // The fixed circle control is outside the rendered arena. Tilt is optional
+    // and calibrated from the phone's neutral angle; touching the circle wins.
     let tx = null;
-    if (MOBILE_INPUT.touchActive) {
-        tx = MOBILE_INPUT.paddleTargetX;
+    let tz = null;
+    if (MOBILE_INPUT.stickActive) {
+        tx = MOBILE_INPUT.stickAnchorX + MOBILE_INPUT.stickX * PADDLE_BOUND;
+        tz = MOBILE_INPUT.stickAnchorZ + MOBILE_INPUT.stickZ * PADDLE_BOUND;
     } else if (MOBILE_INPUT.tiltEnabled && MOBILE_INPUT.tiltMode === 'paddle') {
         tx = MOBILE_INPUT.tiltNormX * PADDLE_BOUND;
+        tz = paddles[0].position.z;
     }
     if (tx === null) return;
-    const p = paddles[0];
     tx = Math.max(-PADDLE_BOUND, Math.min(PADDLE_BOUND, tx));
-    movePaddleTo(0, tx, p.position.z);
+    const p = paddles[0];
+    paddleTarget.x = tx;
+    paddleTarget.z = Math.max(-PADDLE_BOUND, Math.min(PADDLE_BOUND, tz ?? p.position.z));
+    paddleTarget.set = true;
 }
 
 function applyMobileCameraControl() {
@@ -680,6 +739,7 @@ function createFloor() {
         clearcoatRoughness: 0.10,
         transparent: false,
         opacity: 1,
+        side: THREE.DoubleSide,
     });
     applyReflectionsToMaterial(mat, 1.25);
     const floor = new THREE.Mesh(geo, mat);
@@ -887,6 +947,8 @@ function setupPlayers() {
         p.playerId = i;
         p.paddleRadius = basePaddleRadius;
         p.baseRadius = basePaddleRadius;
+        p.userData.motionVelocity = new THREE.Vector3();
+        p.userData.aiTarget = null;
         p.ceilingPenaltyApplied = false;
         scene.add(p);
         paddles.push(p);
@@ -964,7 +1026,10 @@ function spawnBall(ownerIdx, baseSpeed, isMulti) {
     const shGeo = new THREE.CircleGeometry(BALL_RADIUS * 1.6, 28);
     shGeo.rotateX(-Math.PI / 2);
     const shMat = new THREE.MeshBasicMaterial({
-        color: 0x000000, transparent: true, opacity: 0.34,
+        // A dark shadow disappears against this dark floor. A restrained
+        // player-tinted marker keeps the projected landing point visible.
+        color: isMulti ? PLAYER_COLORS[ownerIdx] : CHROME.cyan,
+        transparent: true, opacity: 0.58,
         depthWrite: false,
     });
     const shadow = new THREE.Mesh(shGeo, shMat);
@@ -1038,17 +1103,27 @@ let paddleTarget = { x: 0, z: 0, set: false };
 const keyHeld = Object.create(null);
 
 function onMouseMove(e) {
-    if (!gameActive || paddles.length === 0) return;
+    if (!gameActive || paddles.length === 0 || window.__BB_CAMERA_MODE) return;
     if (e.buttons === 2 || e.buttons === 4) return; // camera controls
 
+    const canvas = renderer && renderer.domElement;
+    if (!canvas) return;
+    if (e.target && e.target !== canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) return;
     const mouse = new THREE.Vector2(
-        (e.clientX / window.innerWidth) * 2 - 1,
-        -(e.clientY / window.innerHeight) * 2 + 1
+        ((e.clientX - rect.left) / rect.width) * 2 - 1,
+        -((e.clientY - rect.top) / rect.height) * 2 + 1
     );
     raycaster.setFromCamera(mouse, camera);
     const intersection = new THREE.Vector3();
     raycaster.ray.intersectPlane(floorPlane, intersection);
     if (!intersection) return;
+
+    // The pointer only steers while its floor projection is inside the arena.
+    // Outside that footprint it stays a normal cursor for the on-screen controls.
+    const floorEdge = HALF_W - 0.5;
+    if (Math.abs(intersection.x) > floorEdge || Math.abs(intersection.z) > floorEdge) return;
 
     const p = paddles[0];
     if (!p || !players[0].alive) return;
@@ -1065,7 +1140,46 @@ function onMouseMove(e) {
 // paddle right, which feels broken even though it is technically consistent.
 // Projecting the camera's own right and forward onto the floor keeps "left"
 // meaning left from wherever you happen to be looking.
-function updateLocalPaddle() {
+function drivePaddleToward(idx, targetX, targetZ, dt, maxSpeed = PADDLE_MAX_SPEED) {
+    const p = paddles[idx];
+    if (!p) return;
+
+    const frameDt = Math.min(0.05, Math.max(0, dt || 1 / 60));
+    targetX = Math.max(-PADDLE_BOUND, Math.min(PADDLE_BOUND, targetX));
+    targetZ = Math.max(-PADDLE_BOUND, Math.min(PADDLE_BOUND, targetZ));
+    const velocity = p.userData.motionVelocity || (p.userData.motionVelocity = new THREE.Vector3());
+    const dx = targetX - p.position.x;
+    const dz = targetZ - p.position.z;
+    const distance = Math.hypot(dx, dz);
+    const desiredSpeed = Math.min(maxSpeed, distance * PADDLE_STEERING_GAIN);
+    const desiredX = distance > 0.001 ? (dx / distance) * desiredSpeed : 0;
+    const desiredZ = distance > 0.001 ? (dz / distance) * desiredSpeed : 0;
+
+    // Accelerate toward the requested direction instead of teleporting or
+    // easing by a frame-dependent fraction. Collision impulses stay in this
+    // velocity, so changing the target is the player's counter-move.
+    let dvx = desiredX - velocity.x;
+    let dvz = desiredZ - velocity.z;
+    const deltaSpeed = Math.hypot(dvx, dvz);
+    const maxDelta = PADDLE_ACCELERATION * frameDt;
+    if (deltaSpeed > maxDelta && deltaSpeed > 0) {
+        const scale = maxDelta / deltaSpeed;
+        dvx *= scale;
+        dvz *= scale;
+    }
+    velocity.x += dvx;
+    velocity.z += dvz;
+
+    const nextX = p.position.x + velocity.x * frameDt;
+    const nextZ = p.position.z + velocity.z * frameDt;
+    const clampedX = Math.max(-PADDLE_BOUND, Math.min(PADDLE_BOUND, nextX));
+    const clampedZ = Math.max(-PADDLE_BOUND, Math.min(PADDLE_BOUND, nextZ));
+    if (clampedX !== nextX) velocity.x = 0;
+    if (clampedZ !== nextZ) velocity.z = 0;
+    movePaddleTo(idx, clampedX, clampedZ);
+}
+
+function updateLocalPaddle(dt = 1 / 60) {
     const p = paddles[0];
     if (!p || !players[0] || !players[0].alive) return;
 
@@ -1081,7 +1195,7 @@ function updateLocalPaddle() {
     const down  = keyHeld.ArrowDown  || keyHeld.KeyS;
 
     if (left || right || up || down) {
-        const step = PADDLE_KEY_SPEED;
+        const step = PADDLE_KEY_SPEED * Math.min(0.05, dt || 1 / 60) * 60;
         const camRight = new THREE.Vector3();
         camera.getWorldDirection(camRight);
         camRight.y = 0;
@@ -1101,15 +1215,14 @@ function updateLocalPaddle() {
         paddleTarget.z = Math.max(-PADDLE_BOUND, Math.min(PADDLE_BOUND, paddleTarget.z));
     }
 
-    // Chase the target. Fast enough to feel direct, damped enough that the
-    // paddle has weight and cannot teleport through a ball between frames.
-    const nx = p.position.x + (paddleTarget.x - p.position.x) * PADDLE_FOLLOW;
-    const nz = p.position.z + (paddleTarget.z - p.position.z) * PADDLE_FOLLOW;
-    movePaddleTo(0, nx, nz);
+    drivePaddleToward(0, paddleTarget.x, paddleTarget.z, dt);
 }
 
 function onWindowResize() {
-    const w = window.innerWidth, h = window.innerHeight;
+    const w = window.innerWidth;
+    const reserved = MOBILE_INPUT.enabled && document.getElementById('bb-mobile-controls')
+        ? MOBILE_INPUT.controlTrayHeight : 0;
+    const h = Math.max(180, window.innerHeight - reserved);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     renderer.setSize(w, h);
@@ -1135,7 +1248,7 @@ function startGame(mode) {
 }
 
 // --- AI for multiplayer paddles — each is an independent rival ---
-function updateAIPaddles() {
+function updateAIPaddles(dt = 1 / 60) {
     for (let i = 1; i < paddles.length; i++) {
         if (!players[i].alive) continue;
         const p = paddles[i];
@@ -1149,9 +1262,9 @@ function updateAIPaddles() {
         // Priority 1: Save MY liability ball (the one that will cost me a life) if it's falling
         const myBall = balls.find(b => b.alive && b.liabilityOwner === i && b.velocity.y < 0);
         if (myBall) {
-            const t = estimateTimeToY(myBall, catchY);
-            targetX = myBall.position.x + myBall.velocity.x * t;
-            targetZ = myBall.position.z + myBall.velocity.z * t;
+            const guess = guessBallIntercept(myBall, catchY);
+            targetX = guess.x;
+            targetZ = guess.z;
             aimBall = myBall;
 
             // But if another ball I don't own is closer and I can steal it, go for that
@@ -1163,10 +1276,10 @@ function updateAIPaddles() {
             let stealBall = null, stealDist = myDist;
             balls.forEach(b => {
                 if (!b.alive || b.liabilityOwner === i || b.velocity.y >= 0) return;
-                const st = estimateTimeToY(b, catchY);
-                const sx = b.position.x + b.velocity.x * st;
-                const sz = b.position.z + b.velocity.z * st;
-                const sd = Math.sqrt(Math.pow(sx - p.position.x, 2) + Math.pow(sz - p.position.z, 2));
+                const estimate = guessBallIntercept(b, catchY);
+                const sx = estimate.x;
+                const sz = estimate.z;
+                const sd = Math.hypot(sx - p.position.x, sz - p.position.z);
                 if (sd < stealDist * 0.7) { // only steal if significantly closer
                     stealBall = b; stealDist = sd;
                     targetX = sx; targetZ = sz;
@@ -1177,17 +1290,15 @@ function updateAIPaddles() {
             // No own ball falling — look for any ball to intercept or block an opponent
 
             // Priority 3: Intercept any falling ball I can reach
-            let bestBall = null, bestTime = Infinity;
+            let bestBall = null, bestScore = Infinity;
             balls.forEach(b => {
                 if (!b.alive || b.velocity.y >= 0) return;
-                const t = estimateTimeToY(b, catchY);
-                const lx = b.position.x + b.velocity.x * t;
-                const lz = b.position.z + b.velocity.z * t;
-                const d = Math.sqrt(Math.pow(lx - p.position.x, 2) + Math.pow(lz - p.position.z, 2));
-                const reachTime = d / 5; // rough paddle speed estimate
-                if (reachTime < t && t < bestTime) {
-                    bestTime = t; bestBall = b;
-                    targetX = lx; targetZ = lz;
+                const guess = guessBallIntercept(b, catchY);
+                const distance = Math.hypot(guess.x - p.position.x, guess.z - p.position.z);
+                const priority = distance + guess.height * 0.18 + Math.random() * 2.5;
+                if (priority < bestScore) {
+                    bestScore = priority; bestBall = b;
+                    targetX = guess.x; targetZ = guess.z;
                     aimBall = b;
                 }
             });
@@ -1206,12 +1317,10 @@ function updateAIPaddles() {
                     // Find rival's ball
                     const rivalBall = balls.find(b => b.alive && b.liabilityOwner === rivalIdx && b.velocity.y < 0);
                     if (rivalBall) {
-                        // Block between rival paddle and their ball's landing
-                        const t = estimateTimeToY(rivalBall, catchY);
-                        const landX = rivalBall.position.x + rivalBall.velocity.x * t;
-                        const landZ = rivalBall.position.z + rivalBall.velocity.z * t;
-                        targetX = (rivalPaddle.position.x + landX) / 2;
-                        targetZ = (rivalPaddle.position.z + landZ) / 2;
+                        // Guess a blocking lane between the rival and the ball.
+                        const guess = guessBallIntercept(rivalBall, catchY);
+                        targetX = (rivalPaddle.position.x + guess.x) / 2;
+                        targetZ = (rivalPaddle.position.z + guess.z) / 2;
                         aimBall = rivalBall;
                     } else {
                         // Rival has no falling ball — roam independently
@@ -1230,33 +1339,28 @@ function updateAIPaddles() {
         if (aimBall) {
             const turb = aimBall.turbulence || 0;
             const spd = aimBall.baseSpeed || SPEED_EASY;
-            const err = 0.35 + turb * 14 + Math.max(0, spd - MIN_BALL_SPEED) * 3.2;
+            const err = AI_PADDLE_AIM_ERROR + turb * 14 + Math.max(0, spd - MIN_BALL_SPEED) * 3.2;
             targetX += (Math.random() - 0.5) * err;
             targetZ += (Math.random() - 0.5) * err;
         }
 
-        // Move toward target — capped at ball speed to prevent teleporting
-        let dx = targetX - p.position.x;
-        let dz = targetZ - p.position.z;
-        const dist = Math.sqrt(dx * dx + dz * dz);
+        // Bots track a recent prediction rather than snapping to every new
+        // reading. That small reaction delay, combined with a lower speed cap,
+        // makes their catches contestable while leaving human steering quick.
+        if (!p.userData.aiTarget) {
+            p.userData.aiTarget = new THREE.Vector3(p.position.x, 0, p.position.z);
+        }
+        const response = 1 - Math.exp(-AI_PADDLE_RESPONSE * Math.min(0.05, dt || 1 / 60));
+        p.userData.aiTarget.x += (targetX - p.userData.aiTarget.x) * response;
+        p.userData.aiTarget.z += (targetZ - p.userData.aiTarget.z) * response;
 
-        let maxSpeed = 0.3; // Default
+        const fastestBall = balls.reduce((speed, ball) =>
+            ball.alive ? Math.max(speed, ball.velocity.length()) : speed, 0);
+        let maxSpeed = Math.max(10, fastestBall * 60 * AI_PADDLE_SPEED_RATIO);
+        maxSpeed = Math.min(maxSpeed, 30);
         const activeBalls = balls.filter(b => b.alive);
-        if (activeBalls.length > 0) {
-            maxSpeed = Math.max(...activeBalls.map(b => b.velocity.length()));
-        }
-
-        // AI shouldn't be perfectly fast; slight constraint keeps it fair
-        maxSpeed *= 0.90;
-
-        if (dist > maxSpeed) {
-            dx = (dx / dist) * maxSpeed;
-            dz = (dz / dist) * maxSpeed;
-        }
-
-        const newX = p.position.x + dx;
-        const newZ = p.position.z + dz;
-        movePaddleTo(i, newX, newZ);
+        if (activeBalls.length === 0) maxSpeed = 10;
+        drivePaddleToward(i, p.userData.aiTarget.x, p.userData.aiTarget.z, dt, maxSpeed);
     }
 }
 
@@ -1303,13 +1407,19 @@ function updateBallMarkers() {
         if (b.groundMarker) {
             b.groundMarker.visible = true;
             b.groundMarker.position.set(b.position.x, floorY, b.position.z);
+            const markerColor = (typeof b.belongsTo === 'number' && b.belongsTo >= 0)
+                ? PLAYER_COLORS[b.belongsTo]
+                : CHROME.cyan;
+            if (b.groundMarker.material.color.getHex() !== markerColor) {
+                b.groundMarker.material.color.setHex(markerColor);
+            }
             // Higher ball, larger and fainter marker. That is how a real shadow
             // behaves, and it is also the cue that carries the height.
             const height = Math.max(0, b.position.y - floorY);
             const t = Math.min(1, height / Math.max(1, HALF_H * 2));
-            const scale = 1 + t * 1.6;
+            const scale = 1 + t * 0.9;
             b.groundMarker.scale.set(scale, scale, scale);
-            b.groundMarker.material.opacity = 0.36 * (1 - t * 0.62);
+            b.groundMarker.material.opacity = 0.58 * (1 - t * 0.42);
         }
 
         if (b.wallGlow) {
@@ -1351,7 +1461,7 @@ function resolvePaddleCollisions() {
 
         let nx, nz;
         if (dist < 0.001) {
-            const angle = Math.random() * Math.PI * 2;
+            const angle = ((a.playerId + 1) * 2.399963229728653) % (Math.PI * 2);
             nx = Math.cos(angle);
             nz = Math.sin(angle);
         } else {
@@ -1360,6 +1470,21 @@ function resolvePaddleCollisions() {
         }
 
         const overlap = minDist - dist;
+        // Treat paddles as equal-mass air-hockey strikers. Only an approaching
+        // pair gets an impulse; its size follows their relative impact speed.
+        // The steering controller remains active next frame, so players can
+        // counter the shove by aiming away or pushing back into it.
+        const velocityA = a.userData.motionVelocity || (a.userData.motionVelocity = new THREE.Vector3());
+        const velocityB = b.userData.motionVelocity || (b.userData.motionVelocity = new THREE.Vector3());
+        const closingSpeed = (velocityA.x - velocityB.x) * nx + (velocityA.z - velocityB.z) * nz;
+        if (closingSpeed < 0) {
+            const impulse = -(1 + PADDLE_COLLISION_RESTITUTION) * closingSpeed * 0.5;
+            velocityA.x += nx * impulse;
+            velocityA.z += nz * impulse;
+            velocityB.x -= nx * impulse;
+            velocityB.z -= nz * impulse;
+        }
+
         let push = overlap / 2;
         if (typeof pushCap === 'number') push = Math.min(push, pushCap);
 
@@ -1431,11 +1556,10 @@ function animate() {
     applyMobilePaddleControl();
     applyMobileCameraControl();
 
-    if (isMulti) updateAIPaddles();
+    if (isMulti) updateAIPaddles(_dt);
 
     // Resolve paddle overlaps — equal and opposite nudge, every frame
-    updateBallMarkers();
-    updateLocalPaddle();
+    updateLocalPaddle(_dt);
     resolvePaddleCollisions();
 
     // Brick half-dimensions for the sphere-AABB test, taken from the SAME source
@@ -1877,6 +2001,9 @@ function animate() {
         }
     }
 
+    // Update the floor projections after the balls move so their shadows stay
+    // directly below the rendered position in the same frame.
+    updateBallMarkers();
     updateHUD();
     renderer.render(scene, camera);
 }
